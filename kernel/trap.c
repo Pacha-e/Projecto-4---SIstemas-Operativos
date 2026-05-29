@@ -3,9 +3,48 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+#include "fcntl.h"
 #include "proc.h"
 #include "defs.h"
 #include "syscall.h"
+#include "vma.h"
+
+// Atiende un fallo de pagina dentro de una region creada con mmap. Reserva
+// memoria fisica, la rellena con el contenido del archivo y la enlaza al
+// pagetable con los permisos derivados de prot. Devuelve 1 si pudo
+// resolver el fallo, 0 si hay que matar al proceso.
+static int
+atender_fallo_mmap(struct proc *p, uint64 va)
+{
+  struct region_memoria *r = buscar_region_por_direccion(p, va);
+  if(r == 0)
+    return 0;
+
+  uint64 pagina = PGROUNDDOWN(va);
+  char *mem = kalloc();
+  if(mem == 0)
+    return 0;
+  memset(mem, 0, PGSIZE);
+
+  // Leemos la pagina correspondiente del archivo. El offset dentro del
+  // archivo se calcula respecto al inicio de la region.
+  uint64 desplazamiento = r->desplazamiento + (pagina - r->direccion);
+  if(r->archivo && r->archivo->type == FD_INODE && r->archivo->ip){
+    ilock(r->archivo->ip);
+    readi(r->archivo->ip, 0, (uint64)mem, desplazamiento, PGSIZE);
+    iunlock(r->archivo->ip);
+  }
+
+  int permisos = permisos_pte_desde_prot(r->prot);
+  if(mappages(p->pagetable, pagina, PGSIZE, (uint64)mem, permisos) != 0){
+    kfree(mem);
+    return 0;
+  }
+  return 1;
+}
 
 struct spinlock tickslock;
 uint ticks;
@@ -62,13 +101,6 @@ usertrap(void)
     // but we want to return to the next instruction.
     p->trapframe->epc += 4;
 
-    // imprimir info de debug para las syscalls del proyecto
-    int sysnum = p->trapframe->a7;
-    if(sysnum >= SYS_hello) {
-      printf("[trap] pid %d: ecall from U-mode, scause=8, sepc=0x%lx, syscall=%d\n",
-        p->pid, r_sepc(), sysnum);
-    }
-
     // an interrupt will change sepc, scause, and sstatus,
     // so enable only now that we're done with those registers.
     intr_on();
@@ -79,8 +111,15 @@ usertrap(void)
   } else if(r_scause() == 15 || r_scause() == 13) {
     uint64 va = r_stval();
     uint64 scause = r_scause();
-    printf("page fault: pid=%d scause=%ld stval=0x%lx\n", p->pid, scause, va);
-    if(p->vr.active && va >= p->vr.start && va < p->vr.start + (uint64)p->vr.size) {
+    // Primero intentamos resolverlo como un fallo de una region mmap.
+    // Si no pertenece a ninguna region, caemos a las rutas previas
+    // (mapzero, lazy sbrk) y por ultimo al fallo letal.
+    if(buscar_region_por_direccion(p, va)){
+      if(atender_fallo_mmap(p, va))
+        p->pagefault_count++;
+      else
+        setkilled(p);
+    } else if(p->vr.active && va >= p->vr.start && va < p->vr.start + (uint64)p->vr.size) {
       uint64 pa = (uint64)kalloc();
       if(pa == 0) {
         setkilled(p);
