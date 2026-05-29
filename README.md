@@ -535,3 +535,114 @@ $ ayuda
 | [`user/user.h`](user/user.h) | Prototipos de syscalls nuevas |
 | [`user/usys.pl`](user/usys.pl) | Generacion de stubs |
 | [`Makefile`](Makefile) | `UPROGS` y `OBJS` actualizados |
+
+---
+
+# Proyecto 4: mmap y munmap sobre xv6-riscv
+
+## Vision general
+
+El Proyecto 4 agrega al kernel dos llamadas al sistema, `mmap` y `munmap`,
+con asignacion perezosa de memoria. La meta es que un proceso pueda mapear
+un archivo en su espacio virtual, leer y escribir sobre el como si fuera
+memoria, y que el respaldo en disco se actualice cuando el mapping es
+compartido.
+
+Cada proceso lleva un arreglo fijo de regiones (`regiones[MAX_REGIONES]`)
+declarado dentro de `struct proc`. Al invocar `mmap` solo se reserva una
+entrada logica y un rango de direcciones virtuales: ninguna pagina fisica
+se asigna hasta que el proceso toque la direccion correspondiente. En ese
+momento `usertrap()` detecta el fallo de pagina, identifica la region,
+pide una pagina con `kalloc`, la rellena con `readi()` desde el inodo y la
+enlaza al pagetable con los permisos de la region.
+
+`munmap` recorre las paginas del rango: las que llegaron a materializarse
+se desmapean y se liberan; si la region es `MAP_COMPARTIDO` y tenia
+`PROT_WRITE`, ademas se persiste la pagina al archivo con `writei` antes
+de soltarla. Al final se cierra el `struct file` y la entrada vuelve a
+quedar libre.
+
+## Interfaz del usuario
+
+```c
+void *mmap(void *direccion, uint64 longitud, int prot,
+           int banderas, int fd, uint64 desplazamiento);
+int   munmap(void *direccion, uint64 longitud);
+```
+
+Banderas soportadas:
+
+| Macro            | Valor | Efecto                                                   |
+|------------------|-------|----------------------------------------------------------|
+| `PROT_READ`      | 0x1   | Lectura permitida en la region                           |
+| `PROT_WRITE`     | 0x2   | Escritura permitida en la region                         |
+| `PROT_EXEC`      | 0x4   | Ejecucion permitida en la region                         |
+| `MAP_PRIVADO`    | 0x1   | Las escrituras no se reflejan en el archivo              |
+| `MAP_COMPARTIDO` | 0x2   | Las escrituras se persisten al archivo en `munmap`/`exit`|
+
+Validaciones que aplican antes de tocar estado:
+
+- `longitud` mayor que cero.
+- Exactamente una de `MAP_PRIVADO` o `MAP_COMPARTIDO`.
+- `prot` solo con bits conocidos.
+- `fd` valido y archivo de tipo inodo.
+- Lecturas requieren archivo abierto con `O_RDONLY` o `O_RDWR`.
+- `MAP_COMPARTIDO | PROT_WRITE` requiere archivo abierto con escritura.
+
+## Como compilar y probar
+
+```bash
+make qemu          # Compila kernel + userspace y arranca xv6 en QEMU.
+mmaptest           # Dentro del shell de xv6 corre los cuatro casos.
+```
+
+Cada caso del programa de prueba imprime su descripcion antes de
+ejecutarse, asi se sigue facil el resultado en la consola. La salida
+esperada es similar a:
+
+```
+[Caso 1] Lectura de un archivo mapeado en modo solo lectura
+Primer caracter leido desde la region: A
+Tercer caracter leido desde la region: C
+
+[Caso 2] Escritura sobre mapping compartido y verificacion en disco
+Tras munmap el archivo empieza por: Z (se espera Z)
+
+[Caso 3] Multiples paginas: cada acceso a una pagina nueva dispara un fallo
+Lecturas dispersas OK: Z B C
+
+[Caso 4] Herencia tras fork: el hijo ve el mismo mapping
+Hijo leyo: Z
+Padre leyo: Z
+
+Todas las pruebas terminaron sin abortar.
+```
+
+Las lineas `page fault: ...` y `[trap] ...` intercaladas son las trazas
+internas heredadas del Proyecto 2: evidencian que cada acceso a una
+pagina nueva esta disparando un fallo y que la syscall correspondiente
+(`mmap=32`, `munmap=33`) se esta despachando.
+
+## Archivos tocados en Proyecto 4
+
+### Kernel
+
+| Archivo                         | Que se hizo                                                       |
+|---------------------------------|-------------------------------------------------------------------|
+| [`kernel/vma.h`](kernel/vma.h)  | `MAX_REGIONES`, banderas, `struct region_memoria`                 |
+| [`kernel/vma.c`](kernel/vma.c)  | `buscar_region_libre`, `buscar_region_por_direccion`, reserva     |
+| [`kernel/proc.h`](kernel/proc.h)| Campo `regiones[MAX_REGIONES]` dentro de `struct proc`            |
+| [`kernel/proc.c`](kernel/proc.c)| `allocproc` inicializa; `kfork` copia + `filedup`; `freeproc` desmapea paginas materializadas y suelta el archivo |
+| [`kernel/sysproc.c`](kernel/sysproc.c) | `sys_mmap` y `sys_munmap`                                  |
+| [`kernel/trap.c`](kernel/trap.c)| `atender_fallo_mmap`, ramificacion previa al fallo letal          |
+| [`kernel/syscall.c`](kernel/syscall.c) / [`kernel/syscall.h`](kernel/syscall.h) | Numeros y tabla de despacho |
+| [`kernel/defs.h`](kernel/defs.h)| Prototipos publicos del modulo VMA                                |
+
+### Usuario
+
+| Archivo                              | Que se hizo                                          |
+|--------------------------------------|------------------------------------------------------|
+| [`user/user.h`](user/user.h)         | Prototipos de `mmap` y `munmap`                      |
+| [`user/usys.pl`](user/usys.pl)       | Entradas para generar los stubs                      |
+| [`user/mmaptest.c`](user/mmaptest.c) | Programa de prueba con cuatro casos                  |
+| [`Makefile`](Makefile)               | `$K/vma.o` en `OBJS`, `$U/_mmaptest` en `UPROGS`     |
