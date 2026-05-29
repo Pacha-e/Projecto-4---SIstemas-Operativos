@@ -1,6 +1,8 @@
 #ifndef PROC_H
 #define PROC_H
 
+#include "vma.h"
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -121,6 +123,7 @@ struct proc {
   char name[16];               // Process name (debugging)
   int pagefault_count;         // lazy faults resueltos exitosamente
   struct vregion vr;           // región mapzero activa
+  struct region_memoria regiones[MAX_REGIONES]; // Regiones mapeadas con mmap.
 };
 
 #endif

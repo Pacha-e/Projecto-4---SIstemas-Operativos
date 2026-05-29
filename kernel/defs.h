@@ -183,4 +183,13 @@ void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
 
 // number of elements in fixed-size array
+// vma.c
+struct file*  filedup(struct file*);
+
+// vma.c
+struct region_memoria* buscar_region_libre(struct proc *p);
+struct region_memoria* buscar_region_por_direccion(struct proc *p, uint64 va);
+uint64                 reservar_rango_virtual(struct proc *p, uint64 longitud);
+int                    permisos_pte_desde_prot(int prot);
+
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
