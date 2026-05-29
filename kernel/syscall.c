@@ -110,6 +110,8 @@ extern uint64 sys_trace(void);
 extern uint64 sys_dumpvm(void);
 extern uint64 sys_map_ro(void);
 extern uint64 sys_mapzero(void);
+extern uint64 sys_mmap(void);
+extern uint64 sys_munmap(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -144,6 +146,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_dumpvm] sys_dumpvm,
 [SYS_map_ro] sys_map_ro,
 [SYS_mapzero] sys_mapzero,
+[SYS_mmap]    sys_mmap,
+[SYS_munmap]  sys_munmap,
 };
 
 // Nombres de syscalls (para imprimir en el trace)
@@ -180,6 +184,8 @@ static char *syscall_names[] = {
 [SYS_dumpvm]    "dumpvm",
 [SYS_map_ro]    "map_ro",
 [SYS_mapzero]   "mapzero",
+[SYS_mmap]      "mmap",
+[SYS_munmap]    "munmap",
 };
 
 void

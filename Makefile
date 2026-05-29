@@ -29,6 +29,7 @@ OBJS = \
   $K/kernelvec.o \
   $K/plic.o \
   $K/virtio_disk.o \
+  $K/vma.o \
   $K/crear_memoria_compartida.o \
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
@@ -162,6 +163,7 @@ UPROGS=\
 	$U/_tpf\
 	$U/_tlazy\
 	$U/_tmmap_sim\
+	$U/_mmaptest\
 
 
 fs.img: mkfs/mkfs README.md $(UPROGS)
@@ -174,7 +176,7 @@ clean:
 	*/*.o */*.d */*.asm */*.sym \
 	$K/kernel fs.img \
 	mkfs/mkfs .gdbinit \
-        $U/usys.S \
+	$U/usys.S \
 	$(UPROGS)
 
 # try to generate a unique GDB port
@@ -208,6 +210,6 @@ print-gdbport:
 QEMU_VERSION := $(shell $(QEMU) --version | head -n 1 | sed -E 's/^QEMU emulator version ([0-9]+\.[0-9]+)\..*/\1/')
 check-qemu-version:
 	@if [ "$(shell echo "$(QEMU_VERSION) >= $(MIN_QEMU_VERSION)" | bc)" -eq 0 ]; then \
-		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
-		exit 1; \
+	        echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
+	        exit 1; \
 	fi

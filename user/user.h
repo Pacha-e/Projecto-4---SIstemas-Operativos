@@ -35,6 +35,8 @@ int trace(int);
 int dumpvm(void);
 int map_ro(void*);
 int mapzero(int);
+void* mmap(void*, uint64, int, int, int, uint64);
+int munmap(void*, uint64);
 
 // ulib.c
 int stat(const char*, struct stat*);

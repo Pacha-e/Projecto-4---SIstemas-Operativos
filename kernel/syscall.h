@@ -30,3 +30,5 @@
 #define SYS_dumpvm 29
 #define SYS_map_ro 30
 #define SYS_mapzero  31
+#define SYS_mmap    32
+#define SYS_munmap  33
