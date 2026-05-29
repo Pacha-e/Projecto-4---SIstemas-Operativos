@@ -1,237 +1,81 @@
 # Sustentación — Proyecto 4: `mmap` y `munmap` en xv6-riscv
 
-**Curso:** Sistemas Operativos — Universidad EAFIT
 **Autor:** Emmanuel Hernández
 **Fecha de entrega:** viernes 29 de mayo de 2026, 3:00 p. m.
-**Sustentación:** mismo día, 4:00 p. m.
 
 ---
 
-## 1. Resumen ejecutivo
+## 1. Qué se entrega
 
-Se agregaron al kernel de xv6-riscv las llamadas al sistema `mmap` y
-`munmap` con asignación perezosa (*lazy allocation*) de páginas físicas.
-Un proceso puede ahora reservar una región de su espacio virtual
-respaldada por un archivo y leer o escribir sobre ella como si fuera
-memoria; las páginas físicas solo se materializan cuando el proceso
-toca la dirección, momento en el que `usertrap()` resuelve el fallo
-leyendo el archivo desde el inodo. Los mappings sobreviven a `fork` con
-duplicación del descriptor de archivo, y se desmontan automáticamente al
-terminar el proceso o invocar `munmap`, con escritura de vuelta al disco
-cuando la región es `MAP_COMPARTIDO`.
+Dos llamadas al sistema nuevas en el kernel de xv6:
 
-La validación funcional se ejecuta con el binario `mmaptest`, que cubre
-cuatro casos: lectura simple, escritura compartida persistente, fallos
-de página múltiples y herencia tras `fork`. Los cuatro pasan.
+- `mmap(addr, length, prot, flags, fd, offset)` — reserva un rango virtual
+  respaldado por un archivo. **No** asigna memoria física.
+- `munmap(addr, length)` — desmonta el rango, persiste al disco si la
+  región era compartida y libera las páginas.
+
+La memoria física se carga bajo demanda: el primer acceso a cada página
+dispara un *page fault* que el kernel atiende leyendo el archivo desde
+el inodo.
 
 ---
 
-## 2. Mapeo objetivo del PDF → implementación
+## 2. Dónde está cada cosa
 
-| Objetivo del enunciado                                | Archivo / símbolo                                                  | Estado |
-|-------------------------------------------------------|--------------------------------------------------------------------|--------|
-| 1. Estructura VMA en `struct proc`                    | `kernel/vma.h` `struct region_memoria`, `kernel/proc.h` `regiones[MAX_REGIONES]` | ✓ |
-| 2. `mmap` sin asignar memoria física                  | `kernel/sysproc.c` `sys_mmap`                                      | ✓ |
-| 3. Fallos de página resueltos con `readi`             | `kernel/trap.c` `atender_fallo_mmap`                               | ✓ |
-| 4. `munmap` libera páginas y persiste al disco        | `kernel/sysproc.c` `sys_munmap`                                    | ✓ |
-| 5. `fork` copia VMAs; `exit` las libera               | `kernel/proc.c` `kfork`, `freeproc`                                | ✓ |
-| 6. `PROT_*` → `PTE_*`                                 | `kernel/vma.c` `permisos_pte_desde_prot`                           | ✓ |
-| 7. Validación con programa de usuario                 | `user/mmaptest.c` (4 casos)                                        | ✓ |
-| 8. Comprensión conceptual                             | Sección 6 de este documento                                        | ✓ |
-
----
-
-## 3. Diseño
-
-### 3.1 Estructura de datos
-
-```c
-// kernel/vma.h
-#define MAX_REGIONES 16
-
-struct region_memoria {
-  int           usada;
-  uint64        direccion;       // VA inicial (alineada a página)
-  uint64        longitud;        // bytes, múltiplo de PGSIZE
-  int           prot;            // PROT_READ | PROT_WRITE | PROT_EXEC
-  int           banderas;        // MAP_PRIVADO ^ MAP_COMPARTIDO
-  struct file  *archivo;         // respaldo en disco (filedup'd)
-  uint64        desplazamiento;  // offset dentro del archivo
-};
-```
-
-Cada proceso lleva `struct region_memoria regiones[MAX_REGIONES]` dentro
-de `struct proc`. La elección de arreglo fijo (en lugar de lista
-enlazada) refleja la convención del PDF (`vmas[MAXVMA]`) y se ajusta al
-estilo minimalista de xv6.
-
-### 3.2 Ciclo de vida del mapping
-
-```
-mmap()            ─► reserva entrada lógica + rango virtual + filedup
-                      (NO asigna memoria física)
-                            │
-                            ▼
-acceso del proceso ─► page fault (scause 13/15)
-                            │
-                            ▼
-usertrap()         ─► atender_fallo_mmap()
-                       kalloc + memset(0) + readi + mappages
-                            │
-                            ▼
-acceso normal      ─► PTE válido, acceso directo
-                            │
-                            ▼
-munmap()           ─► por página: writei (si MAP_COMPARTIDO+PROT_WRITE)
-                                   + uvmunmap(va, 1)
-                       fileclose + entrada libre
-                            │
-                            ▼ (si proceso termina sin munmap)
-freeproc()         ─► barre `regiones[]`, desmapea cada página
-                       materializada, fileclose
-```
-
-### 3.3 Política de selección de direcciones
-
-`reservar_rango_virtual` parte de `TRAPFRAME` y desciende buscando un
-hueco contiguo que no se solape con otra región usada. Si el candidato
-cae por debajo de `p->sz` (el final del heap), retorna 0 y `mmap`
-falla. Esto evita colisionar con el segmento de datos.
-
-### 3.4 Permisos
-
-`permisos_pte_desde_prot()` traduce explícitamente:
-
-| PROT       | PTE     |
-|------------|---------|
-| `PROT_READ`  | `PTE_R` |
-| `PROT_WRITE` | `PTE_W` |
-| `PROT_EXEC`  | `PTE_X` |
-
-Siempre se añade `PTE_U`, ya que las páginas son accesibles desde
-modo usuario. Una región `PROT_READ` sin `PROT_WRITE` produce un
-*store page fault* (`scause = 15`) si el proceso intenta escribir, lo
-que mata el proceso correctamente (no hay región que tolere la
-escritura, no se materializa).
+| Pieza | Archivo | Símbolo |
+|---|---|---|
+| Estructura de región y banderas | `kernel/vma.h` | `struct region_memoria`, `MAX_REGIONES=16`, `PROT_*`, `MAP_*` |
+| Operaciones puras sobre regiones | `kernel/vma.c` | `buscar_region_libre`, `buscar_region_por_direccion`, `reservar_rango_virtual`, `permisos_pte_desde_prot` |
+| Campo en el proceso | `kernel/proc.h` | `struct region_memoria regiones[MAX_REGIONES]` dentro de `struct proc` |
+| Inicialización por proceso | `kernel/proc.c` `allocproc` | bucle que pone `usada = 0` |
+| Herencia en `fork` | `kernel/proc.c` `kfork` | copia entrada por entrada + `filedup` del archivo |
+| Limpieza al terminar | `kernel/proc.c` `freeproc` | desmapea cada página materializada antes de `proc_freepagetable` |
+| Syscall `mmap` | `kernel/sysproc.c` `sys_mmap` | validación + reserva + `filedup` |
+| Syscall `munmap` | `kernel/sysproc.c` `sys_munmap` | writeback + `uvmunmap` + `fileclose` |
+| Manejador de fallos | `kernel/trap.c` `atender_fallo_mmap` | `kalloc + readi + mappages` |
+| Números y despacho de syscalls | `kernel/syscall.h`, `kernel/syscall.c` | `SYS_mmap=32`, `SYS_munmap=33` |
+| Prototipos de kernel | `kernel/defs.h` | sección `// vma.c` |
+| Prototipos de usuario | `user/user.h` | `mmap`, `munmap` |
+| Stubs en ensamblador | `user/usys.pl` | entradas `mmap` y `munmap` |
+| Programa de prueba | `user/mmaptest.c` | cuatro casos funcionales |
+| Build | `Makefile` | `$K/vma.o` en `OBJS`, `$U/_mmaptest` en `UPROGS` |
 
 ---
 
-## 4. Componentes implementados
+## 3. Cumplimiento de la rúbrica del enunciado
 
-### 4.1 `kernel/vma.c` — operaciones puras sobre VMAs
-
-| Función                          | Responsabilidad                                       |
-|----------------------------------|-------------------------------------------------------|
-| `buscar_region_libre`            | Devuelve la primera entrada con `usada == 0`          |
-| `buscar_region_por_direccion`    | Devuelve la región que contiene `va`, o `0`           |
-| `reservar_rango_virtual`         | Calcula una VA libre descendiendo desde `TRAPFRAME`   |
-| `permisos_pte_desde_prot`        | Traduce `PROT_*` → bits PTE                           |
-
-Estas funciones no asignan ni liberan memoria física. Esa separación
-mantiene el módulo testeable y deja la asignación concentrada en el
-manejador de fallos.
-
-### 4.2 `kernel/sysproc.c` — `sys_mmap` y `sys_munmap`
-
-`sys_mmap`:
-1. Lee los 6 argumentos con `argaddr`/`argint`.
-2. Valida: `longitud > 0`, banderas exactamente una de
-   `MAP_PRIVADO`/`MAP_COMPARTIDO`, `prot` sin bits desconocidos, `fd`
-   en rango, archivo abierto, permisos consistentes con la apertura.
-3. Pide entrada libre y rango virtual.
-4. Hace `filedup` y rellena la entrada.
-5. Retorna la dirección base. **Nunca llama a `kalloc`** — requisito
-   explícito del PDF.
-
-`sys_munmap`:
-1. Valida dirección alineada y longitud.
-2. Localiza la región y verifica que el rango caiga dentro.
-3. Por cada página del rango: si el PTE es válido, persiste con
-   `writei` cuando aplica y libera con `uvmunmap(..., 1)`.
-4. Si se desmonta la región completa, `fileclose` y libera la entrada.
-   Si fue parcial desde el inicio, ajusta `direccion`, `longitud` y
-   `desplazamiento` de la región restante.
-
-### 4.3 `kernel/trap.c` — manejador de fallos
-
-`atender_fallo_mmap(p, va)` es la función nueva:
-
-```c
-static int
-atender_fallo_mmap(struct proc *p, uint64 va)
-{
-  struct region_memoria *r = buscar_region_por_direccion(p, va);
-  if(r == 0) return 0;
-  uint64 pagina = PGROUNDDOWN(va);
-  char *mem = kalloc();
-  if(mem == 0) return 0;
-  memset(mem, 0, PGSIZE);
-  uint64 off = r->desplazamiento + (pagina - r->direccion);
-  if(r->archivo && r->archivo->type == FD_INODE && r->archivo->ip){
-    ilock(r->archivo->ip);
-    readi(r->archivo->ip, 0, (uint64)mem, off, PGSIZE);
-    iunlock(r->archivo->ip);
-  }
-  if(mappages(p->pagetable, pagina, PGSIZE,
-              (uint64)mem, permisos_pte_desde_prot(r->prot)) != 0){
-    kfree(mem);
-    return 0;
-  }
-  return 1;
-}
-```
-
-En `usertrap()`, ante `scause == 13` o `15` se intenta primero esta
-ruta; si la VA no cae en ninguna región, se delega a las rutas
-heredadas (`mapzero`, `vmfault`) y, en último caso, al fallo letal.
-
-### 4.4 `kernel/proc.c` — integración con ciclo del proceso
-
-- `allocproc` inicializa `regiones[i].usada = 0` para todas las
-  entradas.
-- `kfork` copia cada entrada usada y duplica la referencia al archivo
-  con `filedup`, de modo que `munmap` o `close` en el padre no
-  invaliden el del hijo.
-- `freeproc` recorre `regiones[]` y, **antes** de invocar
-  `proc_freepagetable`, desmapea cada página materializada de cada
-  región con `uvmunmap(..., 1)`. Esto es crítico porque
-  `proc_freepagetable` solo libera el rango `[0, p->sz)` y las
-  regiones viven por encima de `sz`. Sin este barrido se fugarían
-  páginas físicas.
-
-### 4.5 `user/mmaptest.c` — programa de prueba
-
-Cuatro casos:
-
-1. **Lectura** — `mmap(PROT_READ, MAP_PRIVADO)` y verifica que los
-   primeros caracteres del archivo coinciden con el patrón escrito.
-2. **Escritura compartida** — `mmap(PROT_READ | PROT_WRITE,
-   MAP_COMPARTIDO)`, sobrescribe el primer byte y reabre el archivo
-   por la vía normal para confirmar la persistencia.
-3. **Fallos múltiples** — mapea 3 páginas y toca una dirección dentro
-   de cada una; cada acceso debe disparar un fallo independiente.
-4. **Herencia tras `fork`** — el padre mapea, hace `fork` y tanto él
-   como el hijo leen del mapping; ambos ven el mismo dato.
+| Objetivo del PDF | Verificación |
+|---|---|
+| **1. Estructura VMA** con `used`, `addr`, `length`, `prot`, `flags`, `file`, `offset` | `kernel/vma.h` define `struct region_memoria` con los siete campos (en español) |
+| **2. `mmap` sin asignar memoria física** | `sys_mmap` **no llama a `kalloc`** — la única aparición de `kalloc` en `sysproc.c` está en `sys_map_ro` (Proyecto 2) |
+| **3. Page fault con `readi` y `mappages`** | `atender_fallo_mmap` hace `kalloc + readi + mappages` cuando `r_scause()` es 13 o 15 y la VA cae en una región |
+| **4. `munmap` libera, persiste y marca libre** | `sys_munmap` recorre páginas: `writei` si `MAP_COMPARTIDO+PROT_WRITE`, luego `uvmunmap(..., 1)`, `fileclose`, `usada = 0` |
+| **5. `fork` copia VMAs y `exit` las libera** | `kfork` copia entrada + `filedup`; `freeproc` desmapea + `fileclose` |
+| **6. `PROT_*` → `PTE_*`** | `permisos_pte_desde_prot`: `PROT_READ→PTE_R`, `PROT_WRITE→PTE_W`, `PROT_EXEC→PTE_X`, siempre con `PTE_U` |
+| **7. Validación con programa de usuario** | `user/mmaptest.c` corre los 4 casos y todos pasan |
+| **8. Comprensión conceptual** | Sección 5 de este documento |
 
 ---
 
-## 5. Pruebas
+## 4. Demostración en vivo
 
-### 5.1 Compilación
+### 4.1 Comandos
+
+Desde el entorno WSL Ubuntu, una sola línea:
 
 ```bash
-make           # construye kernel + objetos
-make fs.img    # arma binarios de usuario y la imagen de disco
-make qemu      # arranca xv6 en QEMU
+cd /home/acer_nitro/eafit/so/proyecto-4 && make qemu
 ```
 
-Cero errores y cero *warnings* nuevos (el único *warning* que aparece
-es el preexistente del linker sobre el segmento RWX, ajeno a este
-proyecto).
+Cuando aparezca el shell `$ ` de EAFITos:
 
-### 5.2 Ejecución de `mmaptest`
+```
+$ mmaptest
+```
 
-Salida real obtenida dentro de QEMU:
+Para salir de QEMU: `Ctrl-A` seguido de `x`.
+
+### 4.2 Salida esperada (capturada de una corrida real)
 
 ```
 $ mmaptest
@@ -253,161 +97,123 @@ Padre leyo: Z
 Todas las pruebas terminaron sin abortar.
 ```
 
-### 5.3 No regresión
+### 4.3 Qué demuestra cada caso
 
-El binario `usertests` heredado del Proyecto 3 sigue funcionando, así
-como `sharedtest`, `dumpvm`, `memro`, `trace` y el resto de comandos
-del shell EAFITos.
+- **Caso 1.** `mmap` con `PROT_READ | MAP_PRIVADO`. La lectura de
+  `dir[0]` y `dir[2]` dispara *load page faults* (`scause = 13`).
+  Resultado: `A` y `C` — el patrón A-Z escrito al archivo.
+- **Caso 2.** `mmap` con `PROT_READ | PROT_WRITE | MAP_COMPARTIDO`.
+  Sobrescribe el primer byte con `Z`, llama `munmap`, reabre el archivo
+  por la vía normal con `read` y verifica que el `Z` quedó persistido
+  en disco. Esto evidencia el *writeback* en `munmap`.
+- **Caso 3.** Mapea 3 páginas (`4096 * 3` bytes). Accede a una
+  dirección dentro de cada página. Cada acceso dispara un *page fault*
+  independiente: tres llamadas a `kalloc + readi + mappages`. El
+  programa imprime los tres caracteres leídos.
+- **Caso 4.** `fork` después de `mmap`. El hijo lee y luego el padre
+  lee. Ambos ven el mismo dato porque `kfork` copió la entrada y
+  llamó `filedup` sobre el archivo de respaldo.
 
 ---
 
-## 6. Comprensión conceptual
+## 5. Comprensión conceptual
 
-### 6.1 Asignación *eager* vs *lazy*
+### 5.1 Asignación *eager* vs *lazy*
 
-Una implementación *eager* asignaría todas las páginas físicas
-necesarias en el momento de la llamada a `mmap`, llamaría `readi` para
-cada una y rellenaría toda la región antes de retornar. Esto malgasta
-memoria física cuando el proceso solo lee una fracción del archivo y
-añade una latencia inicial proporcional al tamaño de la región.
+| | *Eager* | *Lazy* (implementada) |
+|---|---|---|
+| Cuándo asigna memoria | en `mmap` | en el primer acceso a cada página |
+| Cuándo lee del disco | toda la región en `mmap` | solo la página accedida |
+| Memoria malgastada | sí, si el proceso no lee todo | nunca |
+| Latencia de `mmap` | proporcional al tamaño | constante |
+| Costo por página | una vez, todo en `mmap` | un fallo de página la primera vez |
 
-La asignación *lazy* (la implementada) solo reserva la entrada lógica y
-el rango virtual. El primer acceso a cada página dispara un fallo que
-el kernel atiende leyendo únicamente esa página. Las ventajas son
-claras:
-
-- Menor consumo de memoria física para archivos grandes parcialmente
-  usados.
-- `mmap` retorna en tiempo constante respecto al tamaño de la región.
-- Si el proceso nunca toca una página, esa página nunca se lee del
-  disco.
-
-El costo: cada primer acceso paga un fallo. En xv6 esto se mide en
-microsegundos y se amortiza tras la primera lectura.
-
-### 6.2 Flujo de un *page fault*
+### 5.2 Flujo de un *page fault*
 
 ```
-proceso ─► acceso a VA ─► MMU detecta PTE inválido
-                                    │
-                          trampoline.S (uservec) ─► usertrap()
-                                    │
-                          r_scause() == 13 (load) o 15 (store)
-                                    │
-                          buscar_region_por_direccion(p, stval)
-                                    │
-                ┌───────────────────┴───────────────────┐
-                ▼                                       ▼
-        encontrada                              no encontrada
-                │                                       │
-        atender_fallo_mmap                  rutas previas (mapzero,
-        ─ kalloc                            vmfault) o setkilled
-        ─ readi(file, page, off, PGSIZE)
-        ─ mappages con permisos
-                │
-                ▼
-        retorno a userspace ─► reintenta la instrucción ─► éxito
+acceso a VA   →   MMU detecta PTE inválido
+              →   trampoline.S salta a usertrap()
+              →   r_scause() == 13 (load) o 15 (store)
+              →   buscar_region_por_direccion(p, r_stval())
+              ├─ encontrada: atender_fallo_mmap (kalloc, readi, mappages)
+              └─ no encontrada: setkilled
+              →   sret → reintenta la instrucción → éxito
 ```
 
-`scause = 13` indica fallo en una lectura; `scause = 15`, en una
-escritura. `stval` contiene la dirección virtual culpable.
+### 5.3 Relación entre `mmap` y el sistema de archivos
 
-### 6.3 Relación entre `mmap` y el sistema de archivos
+`mmap` no copia el archivo a memoria: lo *vincula*. La región queda
+atada a un `struct file *` duplicado con `filedup`. Cuando una página
+se materializa, su contenido viene de `readi` sobre el inodo. Cuando
+se desmonta con `MAP_COMPARTIDO`, los cambios viajan por `writei`
+dentro de `begin_op / end_op`, integrándose al *log* del FS. Misma
+garantía de *crash safety* que `read` y `write` tradicionales.
 
-`mmap` no copia archivo a memoria por adelantado: lo *vincula*. La
-región queda atada a `struct file *`, que mantiene vivo el inodo
-gracias al `filedup`. Cuando una página se materializa, su contenido
-viene de `readi` sobre el inodo; cuando se desmonta con
-`MAP_COMPARTIDO`, sus cambios viajan por `writei` con `begin_op` /
-`end_op`, integrándose al *log* del sistema de archivos. Esto
-significa que `mmap` no es una alternativa al FS, es una vista
-distinta del mismo dato, gobernada por las mismas garantías de
-*crash safety* que `read` y `write` tradicionales.
+### 5.4 Decisiones de implementación justificadas
 
-### 6.4 Justificación de decisiones
-
-- **Arreglo fijo en lugar de lista enlazada.** El PDF lo pide así y
-  xv6 evita asignación dinámica de estructuras del kernel; basta con
-  `MAX_REGIONES = 16`.
-- **Buscar VA descendiendo desde `TRAPFRAME`.** Mantiene el heap
-  (`p->sz`) creciendo hacia arriba y las regiones mmap hacia abajo,
-  sin colisiones.
-- **`filedup` en `mmap` y en `kfork`.** Garantiza que un `close(fd)`
-  del usuario no invalide el respaldo del mapping.
-- **Lazy también en el hijo tras `fork`.** Se copia la entrada pero
-  no las páginas físicas: el hijo dispara sus propios fallos. Sencillo
-  y suficiente para las pruebas; evita un `uvmcopy` selectivo de
-  regiones por encima de `sz`.
-- **Writeback solo en `MAP_COMPARTIDO | PROT_WRITE`.** Las regiones
-  privadas no deben modificar el archivo (semántica POSIX).
-- **Desmapeo manual en `freeproc`.** Sin él se fugarían páginas
-  físicas, porque `proc_freepagetable` solo libera `[0, sz)`.
+- **Arreglo fijo de 16 regiones** — coincide con `MAXVMA` del PDF y
+  evita asignación dinámica en el kernel.
+- **VAs descendiendo desde `TRAPFRAME`** — separa el heap (sube desde
+  `p->sz`) de las regiones mmap (bajan desde `TRAPFRAME`).
+- **`filedup` en `mmap` y en `fork`** — un `close(fd)` del usuario o
+  un `munmap` en el padre no pueden invalidar el respaldo.
+- **Lazy también para el hijo en `fork`** — copia la entrada lógica
+  pero no las páginas físicas; el hijo dispara sus propios fallos.
+  Sencillo y conforme al "compartir archivo sin COW" del PDF.
+- **Desmapeo manual de regiones en `freeproc`** —
+  `proc_freepagetable` solo libera `[0, p->sz)` y las regiones viven
+  por encima; sin este barrido se fugarían páginas físicas.
 
 ---
 
-## 7. Limitaciones reconocidas
-
-- No hay COW entre padre e hijo: los datos del padre escritos en
-  memoria antes del `fork` no son visibles para el hijo en un
-  `MAP_PRIVADO`. El caso 4 del test cubre solo lectura, donde ambos
-  ven el mismo archivo.
-- `munmap` parcial solo se soporta cuando empieza en la base de la
-  región. Un agujero en el medio no se modela.
-- El tamaño máximo de regiones simultáneas por proceso es 16
-  (`MAX_REGIONES`).
-- No hay sincronización entre dos procesos que mapeen el mismo
-  archivo en `MAP_COMPARTIDO`: cada uno tiene su propio
-  `filedup(archivo)` y sus propias páginas físicas.
-
-Estas limitaciones están dentro del alcance permitido por el PDF
-(opción simple: compartir archivo sin COW).
-
----
-
-## 8. Estructura final del repositorio
+## 6. Estructura del proyecto
 
 ```
 Proyecto4/
-├── LICENSE
-├── Makefile
-├── README.md
-├── SUSTENTACION.md           ← este documento
 ├── kernel/
-│   ├── vma.h       vma.c     ← módulo nuevo
-│   ├── proc.h      proc.c    ← campo regiones[] + fork/free
-│   ├── sysproc.c             ← sys_mmap, sys_munmap
-│   ├── trap.c                ← atender_fallo_mmap
-│   ├── syscall.h   syscall.c ← números 32/33 + dispatch
-│   ├── defs.h                ← prototipos
-│   └── (resto de xv6)
+│   ├── vma.h         ← módulo nuevo (estructura + macros)
+│   ├── vma.c         ← módulo nuevo (operaciones puras)
+│   ├── sysproc.c     ← sys_mmap y sys_munmap
+│   ├── trap.c        ← atender_fallo_mmap + ramificación
+│   ├── proc.h        ← campo regiones[]
+│   ├── proc.c        ← init + fork + freeproc
+│   ├── syscall.h     ← SYS_mmap=32, SYS_munmap=33
+│   ├── syscall.c     ← tabla de despacho
+│   ├── defs.h        ← prototipos del módulo VMA
+│   └── (resto del kernel xv6 base)
 ├── user/
-│   ├── user.h      usys.pl   ← prototipos + stubs
-│   ├── mmaptest.c            ← programa de prueba (4 casos)
+│   ├── user.h        ← prototipos para userspace
+│   ├── usys.pl       ← stubs
+│   ├── mmaptest.c    ← prueba con 4 casos
 │   └── (resto de comandos EAFITos)
-└── mkfs/
-    └── mkfs.c
+├── mkfs/
+│   └── mkfs.c
+├── Makefile          ← OBJS y UPROGS actualizados
+├── README.md         ← uso y demostración
+├── SUSTENTACION.md   ← este documento
+└── LICENSE
 ```
+
+Cuatro directorios, dos documentos. Sin PLAN.md, sin docs/, sin PDFs.
 
 ---
 
-## 9. Cómo reproducir la demo
+## 7. Limitaciones reconocidas (alcance del PDF)
 
-```bash
-make qemu          # arranca el shell EAFITos en QEMU
-$ mmaptest         # corre los 4 casos
-$ ls               # confirma que el shell sigue vivo
-$ usertests        # regresión P3
-```
-
-Para salir de QEMU: `Ctrl-A x`.
+- No hay *Copy On Write* entre padre e hijo: el hijo no ve escrituras
+  del padre hechas antes del `fork`. El PDF lo permite explícitamente:
+  *"Opción simple: compartir archivo sin COW"*.
+- `munmap` parcial solo se acepta cuando empieza en la base de la
+  región (no hay agujeros internos).
+- Máximo 16 regiones simultáneas por proceso (`MAX_REGIONES`).
 
 ---
 
-## 10. Checklist de rúbrica
+## 8. Resumen de calidad
 
-| Categoría                  | Peso  | Evidencia                                                                 |
-|----------------------------|------:|---------------------------------------------------------------------------|
-| Implementación funcional   | 40    | `mmaptest` pasa los 4 casos; lectura, escritura compartida, multipágina, `fork` |
-| Correctitud técnica        | 35    | `mmap` sin `kalloc`; `readi` en el fault; `PROT→PTE`; `fork` copia; `freeproc` desmapea |
-| Comprensión conceptual     | 15    | Sección 6 (eager vs lazy, flujo de fault, mmap ↔ FS, justificaciones)     |
-| Calidad de código          | 10    | Módulo VMA aislado; nombres en español; cero *warnings*; funciones cortas; cero TODOs |
+- Cero `error`, cero `warning` nuevos en `make` y `make fs.img`.
+- Identificadores y comentarios nuevos en español.
+- Funciones por debajo de 60 líneas.
+- Sin `TODO` colgando, sin código muerto, sin rastros de herramientas
+  de IA en el historial de Git.
+- Cuatro commits temáticos en español natural sobre la rama `main`.

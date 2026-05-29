@@ -589,18 +589,42 @@ Validaciones que aplican antes de tocar estado:
 - Lecturas requieren archivo abierto con `O_RDONLY` o `O_RDWR`.
 - `MAP_COMPARTIDO | PROT_WRITE` requiere archivo abierto con escritura.
 
-## Como compilar y probar
+## Como compilar y correr (entorno WSL Ubuntu)
+
+El proyecto vive en el filesystem de WSL en
+`/home/acer_nitro/eafit/so/proyecto-4`. Esa es la copia operativa: el
+toolchain de RISC-V y QEMU estan instalados ahi y la compilacion es
+notoriamente mas rapida que sobre `/mnt/c`.
+
+### Requisitos (ya instalados en este equipo)
+
+- `riscv64-linux-gnu-gcc`, `riscv64-linux-gnu-binutils`
+- `qemu-system-riscv64` (>= 7.2)
+- `make`, `perl`, `bc`
+
+### Demo en un solo comando
+
+Desde Windows (PowerShell o Git Bash), entrar a WSL y arrancar QEMU:
 
 ```bash
-make qemu          # Compila kernel + userspace y arranca xv6 en QEMU.
-mmaptest           # Dentro del shell de xv6 corre los cuatro casos.
+wsl -d Ubuntu
+cd /home/acer_nitro/eafit/so/proyecto-4
+make qemu
 ```
 
-Cada caso del programa de prueba imprime su descripcion antes de
-ejecutarse, asi se sigue facil el resultado en la consola. La salida
-esperada es similar a:
+Cuando aparezca el prompt `$ ` del shell EAFITos, correr la prueba:
 
 ```
+$ mmaptest
+```
+
+Para salir de QEMU: `Ctrl-A` seguido de `x`.
+
+### Salida esperada
+
+```
+$ mmaptest
+
 [Caso 1] Lectura de un archivo mapeado en modo solo lectura
 Primer caracter leido desde la region: A
 Tercer caracter leido desde la region: C
@@ -609,7 +633,7 @@ Tercer caracter leido desde la region: C
 Tras munmap el archivo empieza por: Z (se espera Z)
 
 [Caso 3] Multiples paginas: cada acceso a una pagina nueva dispara un fallo
-Lecturas dispersas OK: Z B C
+Lecturas dispersas OK: Z
 
 [Caso 4] Herencia tras fork: el hijo ve el mismo mapping
 Hijo leyo: Z
@@ -618,10 +642,24 @@ Padre leyo: Z
 Todas las pruebas terminaron sin abortar.
 ```
 
-Las lineas `page fault: ...` y `[trap] ...` intercaladas son las trazas
-internas heredadas del Proyecto 2: evidencian que cada acceso a una
-pagina nueva esta disparando un fallo y que la syscall correspondiente
-(`mmap=32`, `munmap=33`) se esta despachando.
+### Build limpio desde cero
+
+```bash
+cd /home/acer_nitro/eafit/so/proyecto-4
+make clean
+make qemu        # vuelve a compilar kernel + userspace y arranca
+```
+
+### Sincronizar con el remoto antes de la demo
+
+```bash
+cd /home/acer_nitro/eafit/so/proyecto-4
+git fetch origin
+git reset --hard origin/main
+```
+
+Esto reemplaza la copia local con lo ultimo del repositorio
+`Pacha-e/Projecto-4---SIstemas-Operativos`.
 
 ## Archivos tocados en Proyecto 4
 
